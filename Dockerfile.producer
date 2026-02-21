@@ -1,0 +1,30 @@
+# Stage 1: Build
+FROM eclipse-temurin:21-jdk-alpine AS builder
+
+WORKDIR /build
+
+# Copiar pom.xml
+COPY producer/pom.xml .
+
+# Copiar código fuente
+COPY producer/src ./src
+
+# Instalar Maven
+RUN apk add --no-cache maven
+
+# Compilar la aplicación
+RUN mvn clean package -DskipTests
+
+# Stage 2: Runtime
+FROM eclipse-temurin:21-jre-alpine
+
+WORKDIR /app
+
+# Copiar JAR compilado desde stage anterior
+COPY --from=builder /build/target/message-producer-1.0.0.jar app.jar
+
+# Crear directorios necesarios
+RUN mkdir -p /app/logs /data/incoming /data/incoming/.temp /data/processed /data/reports
+
+# Configurar punto de entrada
+ENTRYPOINT ["java", "-Xmx2g", "-Xms1g", "-jar", "app.jar"]
