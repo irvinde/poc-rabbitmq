@@ -13,7 +13,7 @@ import java.util.Map;
  */
 public class ReportComparator {
 
-    private static final String REPORTS_DIR = System.getenv().getOrDefault("REPORTS_DIR", "/data/reports");
+    private static final String REPORTS_DIR = getenv("REPORTS_DIR", "W:/reports");
     private static final String PRODUCER_REPORT = REPORTS_DIR + "/report_producer.csv";
     private static final String CONSUMER_REPORT = REPORTS_DIR + "/report_consumer.csv";
     private static final String FINAL_REPORT = REPORTS_DIR + "/report_final.csv";
@@ -233,6 +233,11 @@ public class ReportComparator {
                 System.out.println("  - " + producerErrors + " archivos tuvieron errores al enviar");
             }
         }
+    }
+
+    private static String getenv(String key, String defaultValue) {
+        String v = System.getenv(key);
+        return (v != null && !v.isEmpty()) ? v : defaultValue;
     }
 
     // Clases internas para representar entradas de los reportes

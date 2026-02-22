@@ -10,191 +10,205 @@ import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
-import java.util.HexFormat;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Random;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.stream.Stream;
 
 /**
- * Generador de archivos PDF de prueba con escritura atómica.
- * Genera PDFs en lotes de 10, escribiendo primero a carpeta temporal
- * y moviendo a destino cuando están completos.
+ * Generador de archivos PDF de prueba (Java 8).
+ *
+ * Genera archivos PDF sinteticos de tamano configurable y los copia
+ * al directorio de entrada del productor para simular carga.
+ *
+ * Uso:
+ *   java -jar producer.jar generate [totalArchivos] [tamanoLote] [minMB] [maxMB] [archivosXsegundo]
+ *
+ * Ejemplos:
+ *   java -jar producer.jar generate 20 10 1 5 0    <- 20 archivos, sin pausa entre lotes
+ *   java -jar producer.jar generate 50 5 5 10 2    <- 50 archivos, 2 archivos/segundo
  */
 public class PdfGenerator {
 
-    private static final String PRELOAD_DIR = System.getenv().getOrDefault("PRELOAD_DIR", "/data/preload");
-    private static final String INCOMING_DIR = System.getenv().getOrDefault("INCOMING_DIR", "/data/incoming");
-    private static final String TEMP_DIR = INCOMING_DIR + "/.temp";
-    private static final int DEFAULT_BATCH_SIZE = 10;
-    private static final int MIN_SIZE_MB = 1;  // Tamaño mínimo en MB para pruebas rápidas
-    private static final int MAX_SIZE_MB = 5;  // Tamaño máximo en MB para pruebas rápidas
-    
-    private static final AtomicInteger fileCounter = new AtomicInteger(0);
-    private static final Random random = new Random();
+    private static final String PRELOAD_DIR  = getenv("PRELOAD_DIR",  "W:/preload");
+    private static final String INCOMING_DIR = getenv("INCOMING_DIR", "W:/origen");
+
+    private static final AtomicInteger counter = new AtomicInteger(0);
+    private static final Random        random  = new Random();
 
     public static void main(String[] args) {
-        System.out.println("=== Generador de PDFs de Prueba ===\n");
+        System.out.println("=== Generador de PDFs de Prueba ===");
+        System.out.println();
 
-        int totalFiles = 20;  // Por defecto genera 20 archivos
-        int batchSize = DEFAULT_BATCH_SIZE;
-        int minSizeMB = MIN_SIZE_MB;
-        int maxSizeMB = MAX_SIZE_MB;
+        int totalFiles   = 20;
+        int batchSize    = 10;
+        int minSizeMB    = 1;
+        int maxSizeMB    = 5;
+        int filesPerSec  = 0;  // 0 = sin limite
 
-        // Parsear argumentos
-        if (args.length >= 1) {
-            totalFiles = Integer.parseInt(args[0]);
-        }
-        if (args.length >= 2) {
-            batchSize = Integer.parseInt(args[1]);
-        }
-        if (args.length >= 3) {
-            minSizeMB = Integer.parseInt(args[2]);
-        }
-        if (args.length >= 4) {
-            maxSizeMB = Integer.parseInt(args[3]);
-        }
+        if (args.length >= 1) totalFiles  = Integer.parseInt(args[0]);
+        if (args.length >= 2) batchSize   = Integer.parseInt(args[1]);
+        if (args.length >= 3) minSizeMB   = Integer.parseInt(args[2]);
+        if (args.length >= 4) maxSizeMB   = Integer.parseInt(args[3]);
+        if (args.length >= 5) filesPerSec = Integer.parseInt(args[4]);
 
-        System.out.println("Configuración:");
-        System.out.println("  - Total archivos: " + totalFiles);
-        System.out.println("  - Tamaño por lote: " + batchSize);
-        System.out.println("  - Tamaño: " + minSizeMB + "-" + maxSizeMB + " MB");
-        System.out.println("  - Directorio destino: " + INCOMING_DIR);
+        System.out.println("  Total archivos  : " + totalFiles);
+        System.out.println("  Tamano lote     : " + batchSize);
+        System.out.println("  Tamano archivo  : " + minSizeMB + "-" + maxSizeMB + " MB");
+        System.out.println("  Archivos/segundo: " + (filesPerSec == 0 ? "sin limite" : filesPerSec));
+        System.out.println("  Destino         : " + INCOMING_DIR);
         System.out.println();
 
         try {
-            PdfGenerator generator = new PdfGenerator();
-            generator.generateBatches(totalFiles, batchSize, minSizeMB, maxSizeMB);
+            new PdfGenerator().run(totalFiles, batchSize, minSizeMB, maxSizeMB, filesPerSec);
         } catch (Exception e) {
             System.err.println("Error generando PDFs: " + e.getMessage());
             e.printStackTrace();
         }
     }
 
-    /**
-     * Genera archivos PDF en lotes.
-     */
-    public void generateBatches(int totalFiles, int batchSize, int minSizeMB, int maxSizeMB) 
+    public void run(int totalFiles, int batchSize, int minSizeMB, int maxSizeMB, int filesPerSec)
             throws IOException, NoSuchAlgorithmException {
-        
-        // Crear directorios si no existen
-        Path preloadPath = Paths.get(PRELOAD_DIR);
-        Files.createDirectories(preloadPath);
+
+        Path preloadPath  = Paths.get(PRELOAD_DIR);
         Path incomingPath = Paths.get(INCOMING_DIR);
+        Files.createDirectories(preloadPath);
         Files.createDirectories(incomingPath);
 
-        int generated = 0;
-        int batchNumber = 1;
+        // Contar PDFs ya existentes en preload
+        List<Path> existingPdfs = listPdfs(preloadPath);
+        int toGenerate = totalFiles - existingPdfs.size();
 
-        // Contar los archivos PDF en PRELOAD_DIR para no volver a generarlos
-        long preloadFiles = Files.list(preloadPath)
-                .filter(path -> path.toString().endsWith(".pdf"))
-                .count();
-        int totalFilesGenerate = totalFiles - (int) preloadFiles;
-        System.out.println("Archivos existentes en PRELOAD_DIR: " + preloadFiles);
-        System.out.println("Archivos a generar: " + (totalFilesGenerate));
+        System.out.println("PDFs en preload : " + existingPdfs.size());
+        System.out.println("A generar       : " + Math.max(0, toGenerate));
+        System.out.println();
 
-        if (totalFilesGenerate <= 0) {
-            System.out.println("No hay archivos a generar");
-        } else {
-            for (int i = 0; i < totalFilesGenerate; i++) {
+        if (toGenerate > 0) {
+            for (int i = 0; i < toGenerate; i++) {
                 int sizeMB = minSizeMB + random.nextInt(maxSizeMB - minSizeMB + 1);
-                generateSinglePdf(sizeMB);
-            }
-            System.out.println("Archivos generados y copiados a PRELOAD_DIR: " + totalFilesGenerate);
-        }
-
-        // Obtener la lista de archivos PDF en PRELOAD_DIR y asegurarse de no seleccionar más de totalFiles
-        java.util.List<Path> allPreloadPdfs = Files.list(preloadPath)
-                .filter(path -> path.toString().endsWith(".pdf"))
-                .sorted()
-                .limit(totalFiles)
-                .toList();
-
-        int totalToCopy = allPreloadPdfs.size();
-        generated = 0;
-        batchNumber = 1;
-
-        while (generated < totalToCopy) {
-            int batchCount = Math.min(batchSize, totalToCopy - generated);
-            System.out.println("--- Lote " + batchNumber + ": copiando " + batchCount + " archivos ---");
-
-            for (int i = 0; i < batchCount; i++) {
-                Path source = allPreloadPdfs.get(generated + i);
-                Path dest = incomingPath.resolve(source.getFileName());
-                // Copiar solo si el archivo aún no está en el destino (idempotente)
-                Files.copy(source, dest, StandardCopyOption.REPLACE_EXISTING);
-            }
-            generated += batchCount;
-            System.out.println("  ✓ Lote " + batchNumber + " completado (" + generated + "/" + totalToCopy + ")\n");
-            batchNumber++;
-
-            // Esperar 1 segundo entre lotes para simular la generación gradual de archivos
-            try {
-                Thread.sleep(1000); // 1 segundo entre lotes
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-                break;
+                generatePdf(sizeMB, preloadPath);
             }
         }
 
-        System.out.println("=== Generación completada: " + generated + " archivos ===");
+        // Lista final de PDFs disponibles (hasta totalFiles)
+        List<Path> allPdfs = listPdfs(preloadPath);
+        if (allPdfs.size() > totalFiles) {
+            allPdfs = allPdfs.subList(0, totalFiles);
+        }
+
+        // Copiar en lotes al directorio de entrada
+        int copied      = 0;
+        int batchNum    = 1;
+        long pauseMs    = (filesPerSec > 0) ? (1000L / filesPerSec) : 0;
+
+        while (copied < allPdfs.size()) {
+            int batchEnd = Math.min(copied + batchSize, allPdfs.size());
+            System.out.println("--- Lote " + batchNum + ": copiando archivos "
+                    + (copied + 1) + "-" + batchEnd + " ---");
+
+            for (int i = copied; i < batchEnd; i++) {
+                Path src  = allPdfs.get(i);
+                Path dest = incomingPath.resolve(src.getFileName());
+                Files.copy(src, dest, StandardCopyOption.REPLACE_EXISTING);
+                System.out.println("  -> " + src.getFileName());
+
+                if (pauseMs > 0) {
+                    try { Thread.sleep(pauseMs); } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        return;
+                    }
+                }
+            }
+
+            copied = batchEnd;
+            System.out.println("  Lote " + batchNum + " completado (" + copied + "/" + allPdfs.size() + ")");
+            System.out.println();
+            batchNum++;
+
+            // Pausa de 1 segundo entre lotes (si no hay control por archivo)
+            if (pauseMs == 0 && copied < allPdfs.size()) {
+                try { Thread.sleep(1000); } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    return;
+                }
+            }
+        }
+
+        System.out.println("=== Generacion completada: " + copied + " archivos copiados ===");
     }
 
-    /**
-     * Genera un único archivo PDF con escritura atómica.
-     * 1. Escribe a carpeta temporal con extensión .tmp
-     * 2. Mueve (rename atómico) a carpeta destino con extensión .pdf
-     */
-    private void generateSinglePdf(int sizeMB) throws IOException, NoSuchAlgorithmException {
-        int sequence = fileCounter.incrementAndGet();
-        String timestamp = LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyyMMdd_HHmmss"));
-        String filename = String.format("pdf_%s_%04d.pdf", timestamp, sequence);
-        
-        Path finalFile = Paths.get(PRELOAD_DIR, filename);
+    // -------------------------------------------------------------------------
 
-        int sizeBytes = sizeMB * 1024 * 1024;
-        byte[] content = generatePdfContent(sizeBytes);
-        String checksum = calculateChecksum(content);
+    private void generatePdf(int sizeMB, Path destDir)
+            throws IOException, NoSuchAlgorithmException {
+        int seq = counter.incrementAndGet();
+        String ts       = LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyyMMdd_HHmmss"));
+        String filename = String.format("pdf_%s_%04d.pdf", ts, seq);
+        Path   target   = destDir.resolve(filename);
 
-        // Paso 1: Escribir el archivo 
-        try (OutputStream out = Files.newOutputStream(finalFile)) {
+        byte[] content  = buildPdfContent(sizeMB * 1024 * 1024);
+        String checksum = sha256Hex(content);
+
+        try (OutputStream out = Files.newOutputStream(target)) {
             out.write(content);
             out.flush();
         }
 
-        System.out.println("  [" + sequence + "] " + filename + " (" + sizeMB + " MB) - SHA256: " + checksum.substring(0, 16) + "...");
+        System.out.println("  [GEN] " + filename
+                + " (" + sizeMB + " MB) sha256=" + checksum.substring(0, 16) + "...");
     }
 
     /**
-     * Genera contenido simulando un PDF.
-     * En un caso real, usaría una librería como iText o PDFBox.
-     * Para la POC, generamos bytes con un encabezado PDF válido.
+     * Genera bytes que simulan un PDF minimo valido.
      */
-    private byte[] generatePdfContent(int sizeBytes) {
+    private byte[] buildPdfContent(int sizeBytes) {
         byte[] content = new byte[sizeBytes];
-        
-        // Encabezado PDF mínimo válido
-        String pdfHeader = "%PDF-1.4\n";
-        byte[] headerBytes = pdfHeader.getBytes();
-        System.arraycopy(headerBytes, 0, content, 0, headerBytes.length);
 
-        // Rellenar con patrón repetido (simula contenido)
-        String pattern = "POC_RABBITMQ_PDF_TEST_CONTENT_";
-        byte[] patternBytes = pattern.getBytes();
-        for (int i = headerBytes.length; i < sizeBytes - 6; i++) {
-            content[i] = patternBytes[(i - headerBytes.length) % patternBytes.length];
+        byte[] header  = "%PDF-1.4\n".getBytes();
+        byte[] footer  = "\n%%EOF".getBytes();
+        byte[] pattern = "POC_MINIO_RABBITMQ_TEST_CONTENT_".getBytes();
+
+        System.arraycopy(header, 0, content, 0, header.length);
+        for (int i = header.length; i < sizeBytes - footer.length; i++) {
+            content[i] = pattern[(i - header.length) % pattern.length];
         }
-
-        // Footer PDF
-        String pdfFooter = "\n%%EOF";
-        byte[] footerBytes = pdfFooter.getBytes();
-        System.arraycopy(footerBytes, 0, content, sizeBytes - footerBytes.length, footerBytes.length);
+        System.arraycopy(footer, 0, content, sizeBytes - footer.length, footer.length);
 
         return content;
     }
 
-    private String calculateChecksum(byte[] data) throws NoSuchAlgorithmException {
-        MessageDigest digest = MessageDigest.getInstance("SHA-256");
-        byte[] hash = digest.digest(data);
-        return HexFormat.of().formatHex(hash);
+    private String sha256Hex(byte[] data) throws NoSuchAlgorithmException {
+        byte[] hash = MessageDigest.getInstance("SHA-256").digest(data);
+        StringBuilder sb = new StringBuilder(64);
+        for (byte b : hash) {
+            sb.append(String.format("%02x", b));
+        }
+        return sb.toString();
+    }
+
+    /**
+     * Lista todos los archivos .pdf en un directorio, ordenados por nombre.
+     * Compatible con Java 8 (no usa toList()).
+     */
+    private List<Path> listPdfs(Path dir) throws IOException {
+        List<Path> result = new ArrayList<Path>();
+        Stream<Path> stream = Files.list(dir);
+        try {
+            for (Path p : (Iterable<Path>) stream::iterator) {
+                if (p.toString().endsWith(".pdf")) {
+                    result.add(p);
+                }
+            }
+        } finally {
+            stream.close();
+        }
+        java.util.Collections.sort(result);
+        return result;
+    }
+
+    private static String getenv(String key, String defaultValue) {
+        String v = System.getenv(key);
+        return (v != null && !v.isEmpty()) ? v : defaultValue;
     }
 }
