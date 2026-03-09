@@ -1087,6 +1087,595 @@ Ejemplo: prefetch=5, archivos de 50 MB → 5 × 50 MB = 250 MB
 
 ---
 
-## PRODUCTOR
+## PRODUCTOR (SIDEI - sendiMain)
 
-> *Pendiente: se abordará en una fase posterior.*
+### 1. Visión General
+
+Se integró en la aplicación SIDEI (`sendiMain`) la capacidad de transmitir archivos PDF vía MinIO + RabbitMQ. Se creó un nuevo controller (`DemTxImagenesRabbitMQController`) clonando la arquitectura del controller FTP existente (`DemTxImagenesFTPController`) y adaptándolo con procesamiento paralelo, validación SHA-256 y carga de parámetros desde BD Oracle.
+
+```
+                    ┌─────────────────────────────────────────────────────┐
+                    │                    SIDEI (sendiMain)                 │
+                    │                                                     │
+  W:\Calidad1\      │  ┌──────────────────┐    ┌──────────────────┐      │
+  {color}\*.pdf ──▶ │  │  Controller       │──▶│  Timer + Task     │      │
+                    │  │  (TRANSMITIR/     │   │  (JavaFX binding) │      │
+                    │  │   PAUSAR)         │   │                   │      │
+                    │  └──────────────────┘   │  1. Leer bytes    │      │
+                    │                          │  2. SHA-256       │      │
+  ┌──────────┐      │                          │  3. MinIO upload  │      │
+  │  MinIO   │◀─────┤                          │  4. RabbitMQ pub  │      │
+  │ (bucket  │upload │                          │  5. Mover archivo │      │
+  │  "pdf")  │      │                          │  6. Actualizar BD │      │
+  └──────────┘      │                          │  7. Progress bar  │      │
+                    │                          └──────────────────┘      │
+  ┌──────────┐      │                                                     │
+  │ RabbitMQ │◀─────┤  JSON: {messageId, filename, checksum, ...}         │
+  │  QPDF    │ pub  │                                                     │
+  └──────────┘      │  W:\Enviadas\{color}\ ◀── archivos procesados       │
+                    └─────────────────────────────────────────────────────┘
+```
+
+### 2. Comparativa: Enfoque FTP actual vs MinIO+RabbitMQ
+
+| Aspecto | FTP actual (`DemTxImagenesFTPController`) | Nuevo (`DemTxImagenesRabbitMQController`) |
+|---|---|---|
+| **Detección archivos** | Timer cada N seg → `cargarRutaImagenes()` | **Igual** — mismo timer + Task binding |
+| **Procesamiento** | Secuencial, máx 5 archivos/ciclo (hardcodeado) | **Paralelo** (pool de N hilos), batch configurable desde BD |
+| **Envío** | FTP upload (`ftpCliente.uploadFileFTP()`) + sleep 1s obligatorio | MinIO `putObject` (rápido, red local, sin sleep innecesarios) |
+| **Conexión** | Abre/cierra FTP por cada archivo | Conexión persistente MinIO + RabbitMQ durante toda la sesión |
+| **Integridad** | Ninguna | SHA-256 antes de enviar, incluido en mensaje JSON |
+| **Notificación** | No usa cola | RabbitMQ publish JSON a cola QPDF |
+| **Post-envío** | `actualizarEstadoTransmitida()` + mover a Enviadas | **Igual** — misma llamada a BD + mover (con `synchronized` para seguridad) |
+| **UI** | Task binding (progress, log, porcentaje) | Task binding + **contadores acumulativos** (Enviados, Errores, Pendientes) |
+| **Estabilidad archivos** | No verifica si el archivo terminó de copiarse | **`isComplete()`** — verifica tamaño estable antes de procesar |
+| **Duplicados** | Sin control | **`ConcurrentHashMap`** — evita reprocesar archivos en el mismo ciclo |
+| **Thread-safety UI** | `disableButtons()` llamado desde hilo background (bug) | Envuelto en `Platform.runLater()` (corregido) |
+| **Thread-safety contadores** | `int count` simple | `AtomicInteger` (thread-safe para N hilos) |
+| **Thread-safety log** | Sin protección | `synchronized(logLock)` |
+| **Carga de parámetros** | FTP: `UsuarioApi` → `LoginController` (Base64 desde API) | MinIO/RabbitMQ: BD Oracle tabla PARAMETROS → `MainSigmaController.setearParametrosGlobales()` |
+
+**Estrategia de paralelismo seguro:**
+```
+Batch de 20 archivos → ExecutorService(4 hilos)
+
+  Hilo 1: archivo1 → leer → SHA-256 → MinIO → RabbitMQ(canal1) → move → synchronized{DB} → progress++
+  Hilo 2: archivo2 → leer → SHA-256 → MinIO → RabbitMQ(canal2) → move → synchronized{DB} → progress++
+  Hilo 3: archivo3 → leer → SHA-256 → MinIO → RabbitMQ(canal3) → move → synchronized{DB} → progress++
+  Hilo 4: archivo4 → leer → SHA-256 → MinIO → RabbitMQ(canal4) → move → synchronized{DB} → progress++
+         ↓ (al terminar, toma el siguiente)
+  Hilo 1: archivo5 → ...
+
+  Operaciones pesadas (paralelas): leer bytes (~100ms) + SHA-256 (~50ms) + MinIO upload (~500ms)
+  Operación serializada (rápida):  synchronized { actualizarEstadoTransmitida() } (~1ms)
+```
+
+**Nota:** Los ciclos NO se superponen. El flag `isRunning` impide que un nuevo ciclo arranque hasta que el anterior termine completamente. Cada 30 segundos (configurable) se procesa UN batch; no hay acumulación de hilos.
+
+| Recurso compartido | Mecanismo de protección | Por qué |
+|---|---|---|
+| RabbitMQ Channel | Cada hilo crea su propio canal | Los canales no son thread-safe |
+| `actualizarEstadoTransmitida()` | `synchronized(dbLock)` | Seguridad, aunque cada hilo actualiza fila diferente |
+| Contadores (enviados, errores) | `AtomicInteger` | Incremento concurrente desde N hilos |
+| Progress bar | `Task.updateProgress()` | Thread-safe por diseño de JavaFX Task |
+| TextArea log | `synchronized(logLock)` + `updateMessage()` | Múltiples hilos escriben al log simultáneamente |
+| Labels UI (botones, contadores) | `Platform.runLater()` | JavaFX solo permite actualizaciones desde Application Thread |
+| Set de duplicados | `Collections.newSetFromMap(ConcurrentHashMap)` | Acceso concurrente desde N hilos |
+
+**Tiempo estimado batch de 20 archivos (5MB promedio):**
+
+| Hilos | Tiempo aprox. | Mejora |
+|---|---|---|
+| 1 (secuencial, FTP) | ~20 seg + sleeps | base |
+| 4 (paralelo, MinIO) | ~5 seg | 4x |
+
+### 3. Archivos Creados
+
+#### 3.1 Controller: `DemTxImagenesRabbitMQController.java`
+
+**Proyecto:** `sendiMain`
+**Ruta:** `src/main/java/pe/gob/onpe/sendi/main/controller/DemTxImagenesRabbitMQController.java`
+
+Controller creado como clon de `DemTxImagenesFTPController.java` con las siguientes diferencias:
+
+**Campos nuevos (reemplazan los de FTP):**
+
+| Campo FTP eliminado | Campo nuevo | Propósito |
+|---|---|---|
+| `FTPClientUtil ftpCliente` | `MinioClient minioClient` | Cliente MinIO persistente |
+| `String userName, password, server; int port` | 14 campos MinIO/RabbitMQ | Configuración completa |
+| — | `Connection rabbitConnection` | Conexión RabbitMQ persistente |
+| — | `Gson gson` | Serialización JSON de mensajes |
+| — | `Object dbLock` | Sincronización para acceso a BD |
+| — | `Object logLock` | Sincronización para escritura de log |
+| — | `AtomicInteger contadorEnviados, contadorErrores` | Contadores thread-safe |
+| — | `Set<String> archivosEnProceso` | Detección de duplicados (ConcurrentHashMap) |
+| — | `Label labelEnviados, labelErrores, labelPendientes` | Contadores visuales en UI |
+
+**Métodos — Mapeo de cambios respecto al FTP:**
+
+| Método FTP | Método RabbitMQ | Cambios aplicados |
+|---|---|---|
+| `Constructor()` | `Constructor()` | Lee 14 params de `ConstantCommon`. Crea MinioClient + RabbitMQ Connection persistentes. Declara topología (exchange+queue+bind) |
+| `init()` | `init()` | Título cambiado a `SENDI_NAME_TX_IMAGENES_RABBITMQ`. Usa clases anónimas en vez de lambdas |
+| `WorkerFTP()` | `WorkerMinio()` | **Paralelo** via `ExecutorService.newFixedThreadPool(threadPoolSize)`. Contadores `AtomicInteger`. `disableButtons(false)` envuelto en `Platform.runLater()` |
+| `procesarFile()` (secuencial) | `procesarFilesParallel()` + `procesarFile()` | Divide en N hilos. Cada hilo: canal RabbitMQ propio → leer → SHA-256 → MinIO → RabbitMQ → move → `synchronized{BD}` |
+| — | `isComplete()` | **NUEVO**: Verifica estabilidad de tamaño (200ms) antes de procesar |
+| — | `updateCounters()` | **NUEVO**: Actualiza labels via `Platform.runLater()` |
+| — | `sha256Hex()` | **NUEVO**: Hash SHA-256 Java 8 compatible |
+| `transmitir()` | `transmitir()` | **Corregido**: Toda operación UI envuelta en `Platform.runLater()` (FTP tenía bug `IllegalStateException`) |
+| `cargarRutaImagenes()` | `cargarRutaImagenes()` | Batch size configurable (FTP: hardcodeado a 5). Filtro de duplicados con `archivosEnProceso` |
+| `executeTask()` | `executeTask()` | Null check en `executor` antes de `shutdownNow()` |
+| `btnCerrarAction()` | `btnCerrarAction()` | Agrega cierre de `rabbitConnection` |
+| `appendMessagesToTextArea()` | `appendMessagesToTextArea()` | Agrega `synchronized(logLock)` para thread-safety |
+| `disableButtons()` | `disableButtons()` | Sin cambios (se llama desde `Platform.runLater()`) |
+
+#### 3.2 Vista FXML: `DemTxImagenesMinio.fxml`
+
+**Proyecto:** `sendiMain`
+**Ruta:** `src/main/resources/pe/gob/onpe/sendi/main/view/fxml/DemTxImagenesMinio.fxml`
+
+Copia de `DemTxImagenesFTP.fxml` con estos cambios:
+- `fx:controller` → `pe.gob.onpe.sendi.main.controller.DemTxImagenesRabbitMQController`
+- **3 labels agregados** para contadores: `labelEnviados`, `labelErrores`, `labelPendientes`
+
+```xml
+<!-- Contadores acumulativos (entre progress bar y TextArea) -->
+<HBox spacing="20" alignment="CENTER_LEFT">
+    <Label text="Enviados:" styleClass="titulos_2"/>
+    <Label fx:id="labelEnviados" text="0" styleClass="titulos_2"/>
+    <Label text="Errores:" styleClass="titulos_2"/>
+    <Label fx:id="labelErrores" text="0" styleClass="titulos_2" style="-fx-text-fill: red;"/>
+    <Label text="Pendientes:" styleClass="titulos_2"/>
+    <Label fx:id="labelPendientes" text="0" styleClass="titulos_2"/>
+</HBox>
+```
+
+### 4. Archivos Existentes Modificados
+
+#### 4.1 `pom.xml` — Dependencias Maven
+
+**Ruta:** `sendiMain/pom.xml`
+
+```xml
+<!-- MinIO Java SDK (compatible con Java 8) -->
+<dependency>
+    <groupId>io.minio</groupId>
+    <artifactId>minio</artifactId>
+    <version>8.5.7</version>
+</dependency>
+
+<!-- RabbitMQ AMQP Client -->
+<dependency>
+    <groupId>com.rabbitmq</groupId>
+    <artifactId>amqp-client</artifactId>
+    <version>5.20.0</version>
+    <exclusions>
+        <exclusion>
+            <groupId>org.slf4j</groupId>
+            <artifactId>slf4j-api</artifactId>
+        </exclusion>
+    </exclusions>
+</dependency>
+
+<!-- JSON (Gson) -->
+<dependency>
+    <groupId>com.google.code.gson</groupId>
+    <artifactId>gson</artifactId>
+    <version>2.10.1</version>
+</dependency>
+```
+
+> **IMPORTANTE — Exclusión de SLF4J:** El `amqp-client 5.20.0` trae SLF4J 2.x como dependencia transitiva, pero SIDEI ya usa SLF4J 1.x (con `slf4j-log4j12`). Sin la exclusión se produce `NoSuchMethodError: org.slf4j.helpers.MessageFormatter.format` al abrir la ventana. La exclusión fuerza que RabbitMQ use el SLF4J 1.x existente.
+
+#### 4.2 `ConstantCommon.java` — Variables estáticas MinIO/RabbitMQ
+
+**Ruta:** `sendiCommon/.../constant/ConstantCommon.java`
+
+14 variables estáticas agregadas (se llenan en `MainSigmaController.setearParametrosGlobales()` al inicio):
+
+```java
+// --- MinIO ---
+public static String MINIO_CONEXION_ENDPOINT;
+public static String MINIO_CONEXION_ACCESS_KEY;
+public static String MINIO_CONEXION_SECRET_KEY;
+public static String MINIO_CONEXION_BUCKET;
+public static int    MINIO_CONEXION_BATCH_SIZE;
+public static int    MINIO_CONEXION_THREAD_POOL_SIZE;
+
+// --- RabbitMQ ---
+public static String RABBITMQ_CONEXION_HOST;
+public static int    RABBITMQ_CONEXION_PORT;
+public static String RABBITMQ_CONEXION_USERNAME;
+public static String RABBITMQ_CONEXION_PASSWORD;
+public static String RABBITMQ_CONEXION_QUEUE;
+public static String RABBITMQ_CONEXION_EXCHANGE;
+public static String RABBITMQ_CONEXION_ROUTING_KEY;
+```
+
+#### 4.3 `ConstantInicio.java` — Nombres de parámetros BD
+
+**Ruta:** `sendiCommon/.../constant/ConstantInicio.java`
+
+Constante de título de ventana:
+```java
+public static final String SENDI_NAME_TX_IMAGENES_RABBITMQ = "Transmisión de Imágenes MinIO + RabbitMQ";
+```
+
+14 constantes con los nombres de parámetros en la tabla PARAMETROS de Oracle:
+```java
+/*CONFIGURACION MINIO + RABBITMQ*/
+public static final String PARAM_MINIO_ENDPOINT = "MINIO_ENDPOINT";
+public static final String PARAM_MINIO_ACCESS_KEY = "MINIO_ACCESS_KEY";
+public static final String PARAM_MINIO_SECRET_KEY = "MINIO_SECRET_KEY";
+public static final String PARAM_MINIO_BUCKET = "MINIO_BUCKET";
+public static final String PARAM_MINIO_BATCH_SIZE = "MINIO_BATCH_SIZE";
+public static final String PARAM_MINIO_THREAD_POOL_SIZE = "MINIO_THREAD_POOL_SIZE";
+public static final String PARAM_MINIO_PRODUCER_NAME = "MINIO_PRODUCER_NAME";
+public static final String PARAM_RABBITMQ_HOST = "RABBITMQ_HOST";
+public static final String PARAM_RABBITMQ_PORT = "RABBITMQ_PORT";
+public static final String PARAM_RABBITMQ_USERNAME = "RABBITMQ_USERNAME";
+public static final String PARAM_RABBITMQ_PASSWORD = "RABBITMQ_PASSWORD";
+public static final String PARAM_RABBITMQ_QUEUE = "RABBITMQ_QUEUE";
+public static final String PARAM_RABBITMQ_EXCHANGE = "RABBITMQ_EXCHANGE";
+public static final String PARAM_RABBITMQ_ROUTING_KEY = "RABBITMQ_ROUTING_KEY";
+```
+
+#### 4.4 `MainSigmaController.java` — Carga de parámetros y opción de menú
+
+**Ruta:** `sendiMain/.../controller/MainSigmaController.java`
+
+**4.4.1 Método `setearParametrosGlobales()`** — Carga los 14 parámetros MinIO/RabbitMQ desde BD Oracle, usando el mismo patrón que los parámetros existentes (FTP, rutas, etc.):
+
+```java
+// Parametros MinIO
+Parametros pMinioEndpoint = listaParametros.stream()
+    .filter(p -> p.getNombreParam().equals(PARAM_MINIO_ENDPOINT))
+    .findAny().orElse(null);
+if (pMinioEndpoint != null) {
+    MINIO_CONEXION_ENDPOINT = pMinioEndpoint.getValorParam();
+}
+// ... mismo patrón para los 13 restantes
+// Para int: Integer.parseInt(p.getValorParam())
+```
+
+**4.4.2 Método `opcionTxImagenesMinio()`** — Abre la ventana del nuevo controller:
+
+```java
+public void opcionTxImagenesMinio() throws Exception {
+    Object controllerPadre;
+    Class obj = DemTxImagenesRabbitMQController.class;
+    String controllerName = DemTxImagenesRabbitMQController.class.toString();
+
+    Stage flag = verificaOpcion(controllerName, obj);
+    if (flag != null) {
+        if (flag.isShowing()) {
+            flag.requestFocus();
+            return;
+        } else {
+            controllerPadre = context.getBean(obj);
+            mapBeans.put(controllerName, controllerPadre);
+            DemTxImagenesRabbitMQController txController =
+                    (DemTxImagenesRabbitMQController) controllerPadre;
+            txController.setMainStage(mainStage);
+            txController.init();
+        }
+    }
+}
+```
+
+#### 4.5 `SigmaControllerFactory.java` — Bean del controller
+
+**Ruta:** `sendiMain/.../SigmaControllerFactory.java`
+
+```java
+@Bean
+@Scope(value = "prototype")
+public DemTxImagenesRabbitMQController demTxImagenesRabbitMQController() {
+    return loadController("view/fxml/DemTxImagenesMinio.fxml");
+}
+```
+
+#### 4.6 `UsuarioApi.java` — SIN CAMBIOS
+
+**NO se modificó.** Los parámetros MinIO/RabbitMQ NO van en `UsuarioApi` porque son parámetros de infraestructura, no credenciales de usuario. Se cargan desde la tabla PARAMETROS de Oracle.
+
+#### 4.7 `LoginController.java` — SIN CAMBIOS
+
+**NO se modificó.** La decodificación de parámetros MinIO/RabbitMQ no se hace aquí. Se hace en `MainSigmaController.setearParametrosGlobales()`.
+
+### 5. Carga de Parámetros — Flujo correcto (desde BD Oracle)
+
+**IMPORTANTE:** A diferencia de las credenciales FTP (que vienen de la API de autenticación vía `UsuarioApi`), los parámetros MinIO/RabbitMQ se cargan desde la **tabla PARAMETROS** de Oracle BD, usando el procedimiento `PKG_CONFI_PARAMETROS.sp_lista_parametros`.
+
+```
+┌─ Flujo de carga de parámetros ──────────────────────────────────────────┐
+│                                                                          │
+│  BD Oracle (tabla PARAMETROS)                                            │
+│    ├── MINIO_ENDPOINT = "http://192.168.48.201:9000"                     │
+│    ├── MINIO_ACCESS_KEY = "admin"                                        │
+│    ├── ... (14 registros)                                                │
+│    └── RABBITMQ_ROUTING_KEY = "pdf"                                      │
+│          │                                                               │
+│          ▼                                                               │
+│  PKG_CONFI_PARAMETROS.sp_lista_parametros                                │
+│          │                                                               │
+│          ▼                                                               │
+│  ParametrosDAOImpl → ParametrosServiceImpl → ParametrosServiceBundleImpl │
+│          │                                                               │
+│          ▼                                                               │
+│  MainSigmaController.setearParametrosGlobales()                          │
+│    listaParametros.stream()                                              │
+│      .filter(p -> p.getNombreParam().equals("MINIO_ENDPOINT"))           │
+│      .findAny()                                                          │
+│    MINIO_CONEXION_ENDPOINT = p.getValorParam();                          │
+│          │                                                               │
+│          ▼                                                               │
+│  ConstantCommon (variables estáticas globales)                            │
+│          │                                                               │
+│          ▼                                                               │
+│  DemTxImagenesRabbitMQController (constructor)                           │
+│    this.minioEndpoint = MINIO_CONEXION_ENDPOINT;                         │
+│    this.rabbitHost = RABBITMQ_CONEXION_HOST;                             │
+│    ...                                                                   │
+└──────────────────────────────────────────────────────────────────────────┘
+```
+
+**¿Por qué BD y no UsuarioApi?**
+
+| Tipo de parámetro | Fuente | Razón |
+|---|---|---|
+| Credenciales FTP (user, pass, port, server) | `UsuarioApi` → `LoginController` | Son **por usuario/consulado** — cada usuario puede tener FTP diferente |
+| Parámetros MinIO/RabbitMQ (endpoint, bucket, queue) | BD tabla PARAMETROS → `MainSigmaController` | Son **de infraestructura** — mismos para todos los usuarios del sistema |
+
+### 6. Prerequisito BD — Insertar parámetros en Oracle
+
+Antes del despliegue, insertar los 14 registros en la tabla `PARAMETROS`:
+
+```sql
+INSERT INTO PARAMETROS (NOMBREPARAM, VALORPARAM, DESCPARAM)
+VALUES ('MINIO_ENDPOINT', 'http://192.168.48.201:9000', 'Endpoint del servidor MinIO');
+
+INSERT INTO PARAMETROS (NOMBREPARAM, VALORPARAM, DESCPARAM)
+VALUES ('MINIO_ACCESS_KEY', 'admin', 'Access key de MinIO');
+
+INSERT INTO PARAMETROS (NOMBREPARAM, VALORPARAM, DESCPARAM)
+VALUES ('MINIO_SECRET_KEY', 'admin123', 'Secret key de MinIO');
+
+INSERT INTO PARAMETROS (NOMBREPARAM, VALORPARAM, DESCPARAM)
+VALUES ('MINIO_BUCKET', 'pdf', 'Nombre del bucket en MinIO');
+
+INSERT INTO PARAMETROS (NOMBREPARAM, VALORPARAM, DESCPARAM)
+VALUES ('MINIO_BATCH_SIZE', '20', 'Cantidad maxima de archivos por ciclo');
+
+INSERT INTO PARAMETROS (NOMBREPARAM, VALORPARAM, DESCPARAM)
+VALUES ('MINIO_THREAD_POOL_SIZE', '4', 'Cantidad de hilos paralelos para envio');
+
+INSERT INTO PARAMETROS (NOMBREPARAM, VALORPARAM, DESCPARAM)
+VALUES ('MINIO_PRODUCER_NAME', 'SIDEI_PRODUCTOR', 'Nombre identificador del productor');
+
+INSERT INTO PARAMETROS (NOMBREPARAM, VALORPARAM, DESCPARAM)
+VALUES ('RABBITMQ_HOST', '192.168.48.201', 'Host del servidor RabbitMQ');
+
+INSERT INTO PARAMETROS (NOMBREPARAM, VALORPARAM, DESCPARAM)
+VALUES ('RABBITMQ_PORT', '5672', 'Puerto AMQP de RabbitMQ');
+
+INSERT INTO PARAMETROS (NOMBREPARAM, VALORPARAM, DESCPARAM)
+VALUES ('RABBITMQ_USERNAME', 'admin', 'Usuario de RabbitMQ');
+
+INSERT INTO PARAMETROS (NOMBREPARAM, VALORPARAM, DESCPARAM)
+VALUES ('RABBITMQ_PASSWORD', 'admin123', 'Password de RabbitMQ');
+
+INSERT INTO PARAMETROS (NOMBREPARAM, VALORPARAM, DESCPARAM)
+VALUES ('RABBITMQ_QUEUE', 'QPDF', 'Nombre de la cola RabbitMQ');
+
+INSERT INTO PARAMETROS (NOMBREPARAM, VALORPARAM, DESCPARAM)
+VALUES ('RABBITMQ_EXCHANGE', 'XPDF', 'Nombre del exchange RabbitMQ');
+
+INSERT INTO PARAMETROS (NOMBREPARAM, VALORPARAM, DESCPARAM)
+VALUES ('RABBITMQ_ROUTING_KEY', 'pdf', 'Routing key para el binding exchange-cola');
+
+COMMIT;
+```
+
+> **Nota para Calidad/Producción:** Ajustar los valores de ENDPOINT, HOST, ACCESS_KEY, SECRET_KEY, USERNAME y PASSWORD según el ambiente correspondiente.
+
+### 7. Flujo Completo de Ejecución
+
+```
+┌─ Usuario ──────────────────────────────────────────────────────────────┐
+│                                                                         │
+│  1. Login → LoginController valida usuario via API REST                  │
+│     → MainSigmaController.setearParametrosGlobales()                    │
+│     → Carga 14 parámetros MinIO/RabbitMQ desde BD → ConstantCommon      │
+│                                                                         │
+│  2. Menú → Click "Transmisión MinIO + RabbitMQ"                         │
+│     → opcionTxImagenesMinio()                                           │
+│     → context.getBean(DemTxImagenesRabbitMQController.class)            │
+│     → SigmaControllerFactory.loadController("DemTxImagenesMinio.fxml")  │
+│     → Constructor: crea MinioClient + RabbitMQ Connection               │
+│     → controller.init() → crea Stage, muestra ventana                   │
+│     → Contadores: Enviados=0, Errores=0, Pendientes=0                   │
+│                                                                         │
+│  3. Timer automático (cada 30 seg, configurable en UI):                 │
+│     → executeTask() loop en hilo background                             │
+│     → transmitir() → WorkerMinio() Task                                 │
+│     (también se puede forzar con botón TRANSMITIR)                      │
+│                                                                         │
+│  4. WorkerMinio Task (procesamiento paralelo):                          │
+│     a. cargarRutaImagenes(color):                                       │
+│        - Lista hasta batchSize PDFs del directorio                      │
+│        - Filtra duplicados con archivosEnProceso                        │
+│     b. procesarFilesParallel() → ExecutorService(threadPoolSize hilos): │
+│        ┌────────────────────────────────────────────────────┐           │
+│        │ Hilo 1: procesarFile(archivo1)                      │           │
+│        │   1. isComplete() — verifica estabilidad            │           │
+│        │   2. byte[] = Files.readAllBytes(file)              │           │
+│        │   3. checksum = sha256Hex(bytes)                    │           │
+│        │   4. minioClient.putObject(bucket, file, bytes)     │           │
+│        │   5. channel = connection.createChannel()           │           │
+│        │   6. channel.basicPublish(exchange, routingKey,     │           │
+│        │      JSON {messageId, filename, checksum,           │           │
+│        │            sizeBytes, timestamp, producer})          │           │
+│        │   7. Files.move(file → W:\Enviadas\{color}\)        │           │
+│        │   8. synchronized(dbLock) {                          │           │
+│        │        actualizarEstadoTransmitida(mesa,copia,color) │           │
+│        │      }                                               │           │
+│        │   9. contadorEnviados++ → updateCounters()           │           │
+│        │  10. updateProgress(done, total)                     │           │
+│        │  11. channel.close()                                 │           │
+│        ├────────────────────────────────────────────────────┤           │
+│        │ Hilo 2-4: (mismo flujo en paralelo)                  │           │
+│        │         ↓ (al terminar, toma el siguiente archivo)   │           │
+│        └────────────────────────────────────────────────────┘           │
+│     c. f.get() por cada Future → espera que todos terminen              │
+│     d. awaitTermination(5 min) → red de seguridad                       │
+│     e. isRunning = false → permite siguiente ciclo                      │
+│                                                                         │
+│  5. Click PAUSAR → isPaused = true → no ejecuta transmitir()            │
+│     Click CONTINUAR → isPaused = false → reanuda                        │
+│     (contadores Enviados/Errores persisten, NO se resetean)             │
+│                                                                         │
+│  6. Click CERRAR (solo si no hay proceso activo):                       │
+│     → executorTimer.shutdownNow()                                       │
+│     → rabbitConnection.close() (cierra todos los canales)               │
+│     → stage.close()                                                     │
+└─────────────────────────────────────────────────────────────────────────┘
+```
+
+### 8. Consideraciones Técnicas
+
+#### 8.1 Compatibilidad Java 8 (1.8.0_45)
+
+- **No usar**: `List.of()`, `Map.of()`, `Stream.toList()`, `var`, records, text blocks, `HexFormat`
+- **SHA-256**: `String.format("%02x", b)` en loop
+- **Clases anónimas**: `new Runnable() { ... }` en lugar de lambdas
+- **`Files.readAllBytes()`**: Disponible desde Java 7, OK para Java 8
+- Compilador target: `1.8`
+
+#### 8.2 Conflicto SLF4J (CRÍTICO para despliegue)
+
+El `amqp-client 5.20.0` trae SLF4J 2.x. SIDEI usa SLF4J 1.x. Sin la exclusión en el pom.xml:
+
+```
+NoSuchMethodError: org.slf4j.helpers.MessageFormatter.format(...)
+```
+
+**Solución aplicada:** Exclusión de `slf4j-api` en la dependencia `amqp-client`. Ver sección 4.1.
+
+#### 8.3 Thread-Safety en JavaFX (CRÍTICO)
+
+El controller FTP original tiene un bug: `disableButtons()` y operaciones de binding se llaman desde hilos background, causando `IllegalStateException: Not on FX application thread`.
+
+**Corrección aplicada en el nuevo controller:**
+- `transmitir()`: Toda operación UI (`disableButtons`, `unbind`, `bind`, `addListener`) envuelta en `Platform.runLater()`
+- `WorkerMinio` finally: `disableButtons(false)` envuelto en `Platform.runLater()`
+- `updateCounters()`: Envuelto en `Platform.runLater()`
+
+#### 8.4 Canales RabbitMQ (un canal por hilo)
+
+Los canales de RabbitMQ **no son thread-safe**. Cada hilo del pool crea su propio canal:
+
+```
+Connection (compartida, thread-safe, persistente)
+  ├── Channel (hilo 1) → publish → close
+  ├── Channel (hilo 2) → publish → close
+  ├── Channel (hilo 3) → publish → close
+  └── Channel (hilo 4) → publish → close
+```
+
+- La `Connection` se crea en el constructor y se cierra en `btnCerrarAction()`
+- Cada `Channel` se crea al inicio de `procesarFile()` y se cierra en su `finally`
+- Un canal temporal en el constructor declara topología (exchange + queue + bind)
+
+#### 8.5 Reconexión y Resiliencia
+
+- `ConnectionFactory.setAutomaticRecoveryEnabled(true)` — reconexión automática RabbitMQ
+- `ConnectionFactory.setNetworkRecoveryInterval(5000)` — reintento cada 5 segundos
+- Si MinIO falla al subir → error en log, archivo NO se mueve ni se actualiza BD
+- Si RabbitMQ falla al publicar → error en log, archivo NO se mueve ni se actualiza BD
+- **Operaciones atómicas**: solo se mueve y actualiza BD si TODOS los pasos anteriores fueron exitosos
+
+#### 8.6 Contadores
+
+| Contador | Tipo | Comportamiento |
+|---|---|---|
+| **Enviados** | `AtomicInteger` | Se incrementa por archivo enviado exitosamente. Acumulativo en sesión |
+| **Errores** | `AtomicInteger` | Se incrementa por archivo con error. Acumulativo en sesión |
+| **Pendientes** | Calculado | `total_batch - completados`. Se actualiza por cada archivo que termina |
+
+- **PAUSAR/CONTINUAR**: Contadores Enviados y Errores **no se resetean**
+- **Cerrar y reabrir ventana**: Nueva instancia → contadores en 0
+
+### 9. Resumen de Archivos Modificados
+
+| Acción | Proyecto | Archivo | Descripción |
+|---|---|---|---|
+| **CREAR** | sendiMain | `DemTxImagenesRabbitMQController.java` | Controller con MinIO+RabbitMQ, paralelo, SHA-256 |
+| **CREAR** | sendiMain | `DemTxImagenesMinio.fxml` | Vista FXML clon del FTP + contadores |
+| **MODIFICAR** | sendiMain | `SigmaControllerFactory.java` | Bean `demTxImagenesRabbitMQController()` |
+| **MODIFICAR** | sendiMain | `MainSigmaController.java` | `opcionTxImagenesMinio()` + 14 params en `setearParametrosGlobales()` |
+| **MODIFICAR** | sendiMain | `pom.xml` | Dependencias: minio, amqp-client (con exclusión SLF4J), gson |
+| **MODIFICAR** | sendiCommon | `ConstantInicio.java` | `SENDI_NAME_TX_IMAGENES_RABBITMQ` + 14 constantes `PARAM_*` |
+| **MODIFICAR** | sendiCommon | `ConstantCommon.java` | 14 variables estáticas `MINIO_CONEXION_*`, `RABBITMQ_CONEXION_*` |
+| **SIN CAMBIOS** | sendiDomain | `UsuarioApi.java` | No se modificó — params van por BD, no por API |
+| **SIN CAMBIOS** | sendiMain | `LoginController.java` | No se modificó — params se cargan en MainSigmaController |
+| **BD ORACLE** | — | tabla PARAMETROS | Insertar 14 registros (ver sección 6) |
+
+### 10. Guía de Despliegue — Pase a Calidad y Producción
+
+#### 10.1 Pre-requisitos de infraestructura
+
+| Servicio | Calidad | Producción | Verificación |
+|---|---|---|---|
+| MinIO | `http://{IP_CAL}:9000` | `http://{IP_PROD}:9000` | Bucket `pdf` creado |
+| RabbitMQ | `{IP_CAL}:5672` | `{IP_PROD}:5672` | Exchange `XPDF`, cola `QPDF`, binding con routing key `pdf` |
+| Oracle BD | Tabla PARAMETROS | Tabla PARAMETROS | 14 registros insertados |
+
+#### 10.2 Pasos de despliegue
+
+1. **Insertar parámetros en BD** (ver sección 6)
+   - Ajustar IP, credenciales y nombres según el ambiente
+   - Verificar con: `SELECT * FROM PARAMETROS WHERE NOMBREPARAM LIKE 'MINIO%' OR NOMBREPARAM LIKE 'RABBITMQ%'`
+
+2. **Compilar módulos** (en orden de dependencia):
+   ```cmd
+   cd sendiCommon && mvn clean install
+   cd sendiDomain && mvn clean install
+   cd sendiMain && mvn clean package
+   ```
+
+3. **Desplegar sendiMain** — reemplazar JAR/WAR en el servidor de aplicaciones
+
+4. **Verificar en la aplicación:**
+   - Login → Menú → opción "Transmisión MinIO + RabbitMQ"
+   - La ventana debe abrirse sin errores en el log
+   - Verificar que los parámetros se cargaron: el log debe mostrar "Conectado a MinIO: {endpoint} | RabbitMQ: {host}"
+
+5. **Verificar en consolas de administración:**
+   - RabbitMQ Management (`http://{IP}:15672`): exchange `XPDF` y cola `QPDF` deben existir
+   - MinIO Console (`http://{IP}:9001`): bucket `pdf` debe existir
+
+#### 10.3 Troubleshooting
+
+| Error | Causa | Solución |
+|---|---|---|
+| `NoSuchMethodError: MessageFormatter.format` | Conflicto SLF4J 1.x vs 2.x | Verificar exclusión de `slf4j-api` en `amqp-client` del pom.xml |
+| `IllegalStateException: Not on FX application thread` | Operación UI desde hilo background | Verificar que se use la versión corregida del controller |
+| `Connection refused` al abrir ventana | MinIO o RabbitMQ no accesible | Verificar IP/puerto en tabla PARAMETROS y conectividad de red |
+| Parámetros vacíos (null/0) | No se insertaron registros en BD | Ejecutar los 14 INSERTs de la sección 6 |
+| `BucketNotFoundException` | Bucket no existe en MinIO | El constructor lo crea automáticamente, verificar credenciales |
+
+### 11. Verificación Funcional
+
+1. **Compilar** `sendiCommon`, `sendiDomain`, `sendiMain` sin errores
+2. **Abrir SIDEI** → menú → opción "Transmisión MinIO + RabbitMQ"
+3. **Ventana se abre** con título, botones, progress bar, log, contadores en 0
+4. **Copiar PDFs** a `W:\Calidad1\{color}\`
+5. **Esperar 30s** (o click TRANSMITIR) → log muestra `[SENT]` en paralelo, contadores se actualizan
+6. **Verificar en RabbitMQ Management** (`http://{IP}:15672`) que mensajes aparecen en QPDF
+7. **Verificar en MinIO Console** (`http://{IP}:9001`) que PDFs están en bucket `pdf`
+8. **Verificar BD** — estados actualizados con `actualizarEstadoTransmitida()`
+9. **Click PAUSAR** → transmisión se detiene. Click CONTINUAR → reanuda con contadores acumulados
+10. **Click CERRAR** → conexión RabbitMQ se cierra, ventana se cierra sin errores
+14. **Levantar consumidor** (suiteTransmisionRecepcion) → verificar que descarga los archivos y valida SHA-256
